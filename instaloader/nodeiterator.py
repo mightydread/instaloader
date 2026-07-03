@@ -83,10 +83,12 @@ class NodeIterator(Iterator[T]):
                  query_referer: Optional[str] = None,
                  first_data: Optional[Dict[str, Any]] = None,
                  is_first: Optional[Callable[[T, Optional[T]], bool]] = None,
-                 doc_id: Optional[str] = None):
+                 doc_id: Optional[str] = None,
+                 query_name: Optional[str] = None):
         self._context = context
         self._query_hash = query_hash
         self._doc_id = doc_id
+        self._query_name = query_name
         self._edge_extractor = edge_extractor
         self._node_wrapper = node_wrapper
         self._query_variables = query_variables if query_variables is not None else {}
@@ -109,17 +111,25 @@ class NodeIterator(Iterator[T]):
             return self._query_query_hash(self._query_hash, after)
 
     def _query_doc_id(self, doc_id: str, after: Optional[str] = None) -> Dict:
-        pagination_variables: Dict[str, Any] = {'__relay_internal__pv__PolarisFeedShareMenurelayprovider': False}
+        pagination_variables: Dict[str, Any] = {}
+        if self._query_name is None:
+            # Legacy path: provider flag is supplied by build_provider_variables when a
+            # query_name drives the auto-healing named query instead.
+            pagination_variables['__relay_internal__pv__PolarisFeedShareMenurelayprovider'] = False
         if after is not None:
             pagination_variables['after'] = after
             pagination_variables['before'] = None
             pagination_variables['first'] = 12
             pagination_variables['last'] = None
-        data = self._edge_extractor(
-            self._context.doc_id_graphql_query(
-                doc_id, {**self._query_variables, **pagination_variables}, self._query_referer
+        variables = {**self._query_variables, **pagination_variables}
+        if self._query_name is not None:
+            response = self._context.named_doc_id_graphql_query(
+                self._query_name, variables, self._query_referer,
+                validate=lambda d: 'edges' in self._edge_extractor(d),
             )
-        )
+        else:
+            response = self._context.doc_id_graphql_query(doc_id, variables, self._query_referer)
+        data = self._edge_extractor(response)
         self._best_before = datetime.now() + NodeIterator._shelf_life
         return data
 
@@ -237,11 +247,13 @@ class NodeIterator(Iterator[T]):
         """
         if self._total_index or self._page_index:
             raise InvalidArgumentException("thaw() called on already-used iterator.")
+        # When a query_name drives the iterator, its doc_id may be auto-healed to a new
+        # value between freezing and thawing, so it is not part of the resume identity.
         if (self._query_hash != frozen.query_hash or
                 self._query_variables != frozen.query_variables or
                 self._query_referer != frozen.query_referer or
                 self._context.username != frozen.context_username or
-                self._doc_id != frozen.doc_id):
+                (self._query_name is None and self._doc_id != frozen.doc_id)):
             raise InvalidArgumentException("Mismatching resume information.")
         if not frozen.best_before:
             raise InvalidArgumentException("\"best before\" date missing.")

@@ -6,7 +6,12 @@ class InstaloaderException(Exception):
 
 
 class QueryReturnedBadRequestException(InstaloaderException):
-    pass
+    """.. versionchanged:: 4.16
+       Added the ``response_json`` attribute carrying the parsed 400 response body."""
+
+    def __init__(self, *args, response_json=None):
+        super().__init__(*args)
+        self.response_json = response_json
 
 
 class QueryReturnedForbiddenException(InstaloaderException):

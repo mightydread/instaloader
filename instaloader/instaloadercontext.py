@@ -1,9 +1,12 @@
+import getpass
 import json
 import os
 import pickle
+import platform
 import random
 import shutil
 import sys
+import tempfile
 import textwrap
 import time
 import urllib.parse
@@ -17,6 +20,20 @@ import requests
 import requests.utils
 
 from .exceptions import *
+from .queryids import (DEFAULT_DISCOVERY_URL, DISCOVERY_URL_FOR, DocIdResolver, build_provider_variables,
+                       is_stale_query_error)
+
+
+def _get_config_dir() -> str:
+    if platform.system() == "Windows":
+        # on Windows, use %LOCALAPPDATA%\Instaloader
+        localappdata = os.getenv("LOCALAPPDATA")
+        if localappdata is not None:
+            return os.path.join(localappdata, "Instaloader")
+        # legacy fallback - store in temp dir if %LOCALAPPDATA% is not set
+        return os.path.join(tempfile.gettempdir(), ".instaloader-" + getpass.getuser())
+    # on Unix, use ~/.config/instaloader
+    return os.path.join(os.getenv("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "instaloader")
 
 
 def copy_session(session: requests.Session, request_timeout: Optional[float] = None) -> requests.Session:
@@ -82,7 +99,8 @@ class InstaloaderContext:
                  max_connection_attempts: int = 3, request_timeout: float = 300.0,
                  rate_controller: Optional[Callable[["InstaloaderContext"], "RateController"]] = None,
                  fatal_status_codes: Optional[List[int]] = None,
-                 iphone_support: bool = True):
+                 iphone_support: bool = True,
+                 auto_heal: bool = True):
 
         self.user_agent = user_agent if user_agent is not None else default_user_agent()
         self.request_timeout = request_timeout
@@ -96,6 +114,9 @@ class InstaloaderContext:
         self.two_factor_auth_pending = None
         self.iphone_support = iphone_support
         self.iphone_headers = default_iphone_headers()
+        self.auto_heal = auto_heal
+        self._doc_id_resolver = DocIdResolver(self, os.path.join(_get_config_dir(), "query-ids.json"),
+                                              enabled=auto_heal)
 
         # error log, filled with error() and printed at the end of Instaloader.main()
         self.error_log: List[str] = []
@@ -450,16 +471,19 @@ class InstaloaderContext:
                 response_headers.clear()
                 response_headers.update(resp.headers)
             if resp.status_code == 400:
+                response_json = None
                 with suppress(json.decoder.JSONDecodeError):
-                    if resp.json().get("message") in [
-                        "feedback_required",
-                        "checkpoint_required",
-                        "challenge_required",
-                    ]:
-                        # Raise AbortDownloadException in case of substantial Instagram
-                        # requirements to stop producing more requests
-                        raise AbortDownloadException(self._response_error(resp))
-                raise QueryReturnedBadRequestException(self._response_error(resp))
+                    response_json = resp.json()
+                if isinstance(response_json, dict) and response_json.get("message") in [
+                    "feedback_required",
+                    "checkpoint_required",
+                    "challenge_required",
+                ]:
+                    # Raise AbortDownloadException in case of substantial Instagram
+                    # requirements to stop producing more requests
+                    raise AbortDownloadException(self._response_error(resp))
+                raise QueryReturnedBadRequestException(self._response_error(resp),
+                                                       response_json=response_json)
             if resp.status_code == 404:
                 raise QueryReturnedNotFoundException(self._response_error(resp))
             if resp.status_code == 429:
@@ -561,6 +585,71 @@ class InstaloaderContext:
         if 'status' not in resp_json:
             self.error("GraphQL response did not contain a \"status\" field.")
         return resp_json
+
+    def _scrape_sessions(self) -> List[requests.Session]:
+        """Sessions used to scrape query ids from Instagram's bundles, tried in order.
+
+        Prefers the anonymous session (bundles are public CDN assets, keeping auth
+        cookies off the CDN and preserving the authed rate budget); falls back to a
+        copy of the logged-in session when logged in, in case anonymous access is
+        gated behind a login wall."""
+        sessions = [self.get_anonymous_session()]
+        if self.is_logged_in:
+            sessions.append(copy_session(self._session, self.request_timeout))
+        return sessions
+
+    def named_doc_id_graphql_query(self, query_name: str, variables: Dict[str, Any],
+                                   referer: Optional[str] = None,
+                                   validate: Optional[Callable[[Dict[str, Any]], bool]] = None
+                                   ) -> Dict[str, Any]:
+        """Do a doc_id-based GraphQL query addressed by a stable relay operation name.
+
+        The ``doc_id`` and required providers are resolved from the auto-heal cache
+        (falling back to the baked-in default). If the query fails with a stale
+        persisted-query error and auto-heal is enabled, the current ``doc_id`` and
+        providers are scraped from Instagram's public bundles and the query is
+        retried once. A scraped ``doc_id`` is adopted (and persisted) only if the
+        retried response passes ``validate`` -- guarding against Instagram changing
+        the query's variable contract, in which case the original error is re-raised.
+
+        .. versionadded:: 4.16
+
+        :param query_name: Relay operation name, e.g. ``PolarisProfilePageContentQuery``.
+        :param variables: Query variables excluding provider flags (added automatically).
+        :param referer: HTTP Referer, or None.
+        :param validate: Predicate on the healed response; heal is accepted only if it
+            returns True. Exceptions raised by it count as a failed validation.
+        """
+        artifact = self._doc_id_resolver.resolve(query_name)
+
+        def run(current):
+            merged = {**build_provider_variables(current.provider_names), **variables}
+            return self.doc_id_graphql_query(current.doc_id, merged, referer)
+
+        try:
+            return run(artifact)
+        except QueryReturnedBadRequestException as err:
+            if not self.auto_heal or not is_stale_query_error(err):
+                raise
+            discovery_url = DISCOVERY_URL_FOR.get(query_name, DEFAULT_DISCOVERY_URL)
+            candidate = self._doc_id_resolver.scrape_candidate(discovery_url, self._scrape_sessions(),
+                                                               query_name)
+            if candidate is None or candidate == artifact:
+                raise
+            try:
+                result = run(candidate)
+            except QueryReturnedBadRequestException:
+                raise err
+            if validate is not None:
+                try:
+                    accepted = validate(result)
+                except Exception:  # noqa: BLE001 - a throwing validator means "not accepted"
+                    accepted = False
+                if not accepted:
+                    raise err
+            self.log("Auto-heal: updated doc_id for {} to {}.".format(query_name, candidate.doc_id))
+            self._doc_id_resolver.commit(query_name, candidate)
+            return result
 
     def graphql_node_list(self, query_hash: str, query_variables: Dict[str, Any],
                           query_referer: Optional[str],

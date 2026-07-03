@@ -319,8 +319,9 @@ class Post:
 
     def _obtain_metadata(self):
         if not self._full_metadata_dict:
-            pic_json = self._context.doc_id_graphql_query(
-                "8845758582119845", {"shortcode": self.shortcode}
+            pic_json = self._context.named_doc_id_graphql_query(
+                "PolarisPostRootQuery", {"shortcode": self.shortcode},
+                validate=lambda d: d.get("data", {}).get("xdt_shortcode_media") is not None,
             )["data"]["xdt_shortcode_media"]
             if pic_json is None:
                 raise BadResponseException("Fetching Post metadata failed.")
@@ -910,7 +911,10 @@ class Profile:
         :param username: Username
         :raises: :class:`ProfileNotExistsException`
         """
-        data = context.doc_id_graphql_query("26347858941511777", {"hasQuery": True, "query": username})["data"]
+        data = context.named_doc_id_graphql_query(
+            "PolarisSearchBoxQuery", {"hasQuery": True, "query": username},
+            validate=lambda d: d.get("data", {}).get("xdt_api__v1__fbsearch__non_profiled_serp") is not None,
+        )["data"]
         if data:
             for user in data["xdt_api__v1__fbsearch__non_profiled_serp"]["users"]:
                 if user["username"].lower() == username.lower():
@@ -987,12 +991,11 @@ class Profile:
                 variables = {
                     "id": str(user_id),
                     "render_surface": "PROFILE",
-                    "__relay_internal__pv__PolarisCannesGuardianExperienceEnabledrelayprovider": True,
-                    "__relay_internal__pv__PolarisCASB976ProfileEnabledrelayprovider": False,
-                    "__relay_internal__pv__PolarisWebSchoolsEnabledrelayprovider": False,
-                    "__relay_internal__pv__PolarisRepostsConsumptionEnabledrelayprovider": False,
                 }
-                data = self._context.doc_id_graphql_query('26672929172408668', variables)
+                data = self._context.named_doc_id_graphql_query(
+                    "PolarisProfilePageContentQuery", variables,
+                    validate=lambda d: d.get("data", {}).get("user") is not None,
+                )
                 if data is None:
                     raise QueryReturnedNotFoundException('GraphQL query returned None')
                 user_data = data.get('data', {}).get('user')
@@ -1284,6 +1287,8 @@ class Profile:
             query_referer="https://www.instagram.com/{0}/".format(self.username),
             is_first=Profile._make_is_newest_checker(),
             doc_id="7898261790222653" if logged_in else "7950326061742207",
+            query_name=("PolarisProfilePostsQuery" if logged_in
+                        else "PolarisOwnerToTimelineMediaLoggedOutQuery"),
             query_hash=None,
             first_data=(None if logged_in else self._metadata("edge_owner_to_timeline_media")),
         )
@@ -1343,6 +1348,7 @@ class Profile:
             is_first = Profile._make_is_newest_checker(),
             # fb_api_req_friendly_name=PolarisProfileReelsTabContentQuery_connection
             doc_id = '7845543455542541',
+            query_name = 'PolarisProfileReelsTabContentQuery',
             query_hash = None,
         )
 
